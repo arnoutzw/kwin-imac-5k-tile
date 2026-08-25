@@ -914,9 +914,9 @@ void Device::setOutputName(const QString &name)
         auto *output = *it;
         setOutput(output);
         m_outputUuid = output->uuid();
-        writeEntry(ConfigKey::OutputUuid, m_outputUuid);
     }
     Q_EMIT outputNameChanged();
+    writeEntry(ConfigKey::OutputUuid, m_outputUuid);
 #endif
 }
 
