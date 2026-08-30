@@ -26,6 +26,17 @@ namespace KWin
 class DrmConnector;
 class DrmCrtc;
 
+struct DrmTileInfo
+{
+    uint32_t groupId;
+    bool singleMonitor;
+    QSize gridSize;
+    QPoint location;
+    QSize tileSize;
+
+    bool isValid() const;
+};
+
 /**
  * The DrmConnectorMode class represents a native mode and the associated blob.
  */
@@ -33,6 +44,7 @@ class DrmConnectorMode : public OutputMode
 {
 public:
     DrmConnectorMode(DrmConnector *connector, drmModeModeInfo nativeMode);
+    DrmConnectorMode(DrmConnector *connector, drmModeModeInfo nativeMode, const QSize &logicalSize, OutputModeline::Flags additionalFlags);
     DrmConnectorMode(DrmConnector *connector, const OutputModeline &modeline);
 
     drmModeModeInfo *nativeMode();
@@ -67,6 +79,7 @@ public:
     QString connectorName() const;
     QString modelName() const;
     QSize physicalSize() const;
+    std::optional<DrmTileInfo> tileInfo() const;
     /**
      * @returns the mst path of the connector. Is empty if invalid
      */
@@ -145,6 +158,7 @@ public:
     DrmEnumProperty<Colorspace> colorspace;
     DrmProperty path;
     DrmEnumProperty<AbmLevel> abmLevel;
+    DrmProperty tile;
 
     static DrmContentType kwinToDrmContentType(ContentType type);
     static OutputTransform toKWinTransform(PanelOrientation orientation);
@@ -161,6 +175,7 @@ private:
     QList<std::shared_ptr<DrmConnectorMode>> m_modes;
     uint32_t m_possibleCrtcs = 0;
     QByteArray m_mstPath;
+    std::optional<DrmTileInfo> m_tileInfo;
 
     friend QDebug &operator<<(QDebug &s, const KWin::DrmConnector *obj);
 };

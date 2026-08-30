@@ -43,6 +43,24 @@ DrmConnectorMode::DrmConnectorMode(DrmConnector *connector, drmModeModeInfo nati
 {
 }
 
+DrmConnectorMode::DrmConnectorMode(DrmConnector *connector, drmModeModeInfo nativeMode, const QSize &logicalSize, OutputModeline::Flags additionalFlags)
+    : OutputMode(OutputModeline(logicalSize,
+                                uint32_t(uint64_t(nativeMode.clock) * 1'000'000 / nativeMode.htotal / nativeMode.vtotal),
+                                additionalFlags | (nativeMode.type & DRM_MODE_TYPE_PREFERRED ? OutputModeline::Flag::Preferred : OutputModeline::Flags{})))
+    , m_connector(connector)
+    , m_nativeMode(nativeMode)
+{
+}
+
+bool DrmTileInfo::isValid() const
+{
+    return groupId != 0 && singleMonitor
+        && gridSize.width() > 0 && gridSize.height() > 0
+        && location.x() >= 0 && location.x() < gridSize.width()
+        && location.y() >= 0 && location.y() < gridSize.height()
+        && tileSize.width() > 0 && tileSize.height() > 0;
+}
+
 DrmConnectorMode::DrmConnectorMode(DrmConnector *connector, const OutputModeline &modeline)
     : OutputMode(modeline)
     , m_connector(connector)
@@ -181,6 +199,7 @@ DrmConnector::DrmConnector(DrmGpu *gpu, uint32_t connectorId)
                                                                              QByteArrayLiteral("bias max"),
                                                                              QByteArrayLiteral("max"),
                                                                          })
+    , tile(this, QByteArrayLiteral("TILE"))
 {
 }
 
@@ -230,6 +249,11 @@ bool DrmConnector::isInternal() const
 QSize DrmConnector::physicalSize() const
 {
     return m_physicalSize;
+}
+
+std::optional<DrmTileInfo> DrmConnector::tileInfo() const
+{
+    return m_tileInfo;
 }
 
 QByteArray DrmConnector::mstPath() const
@@ -293,6 +317,7 @@ bool DrmConnector::updateProperties()
     colorspace.update(props);
     path.update(props);
     abmLevel.update(props);
+    tile.update(props);
 
     if (gpu()->atomicModeSetting() && !crtcId.isValid()) {
         qCWarning(KWIN_DRM) << "Failed to update the basic connector properties (CRTC_ID)";
@@ -364,6 +389,31 @@ bool DrmConnector::updateProperties()
             }
         } else {
             qCWarning(KWIN_DRM) << "Unknown path type detected:" << value;
+        }
+    }
+
+    m_tileInfo.reset();
+    if (auto blob = tile.immutableBlob()) {
+        const QByteArray value(static_cast<const char *>(blob->data), blob->length);
+        const QList<QByteArray> fields = value.split(':');
+        if (fields.size() == 8) {
+            bool ok[8] = {};
+            DrmTileInfo info{
+                .groupId = fields[0].toUInt(&ok[0]),
+                .singleMonitor = fields[1].toUInt(&ok[1]) != 0,
+                .gridSize = QSize(fields[2].toInt(&ok[2]), fields[3].toInt(&ok[3])),
+                .location = QPoint(fields[4].toInt(&ok[4]), fields[5].toInt(&ok[5])),
+                .tileSize = QSize(fields[6].toInt(&ok[6]), fields[7].toInt(&ok[7])),
+            };
+            if (std::ranges::all_of(ok, [](bool value) {
+                return value;
+            }) && info.isValid()) {
+                m_tileInfo = info;
+            } else {
+                qCWarning(KWIN_DRM) << "Invalid TILE property on connector" << this << value;
+            }
+        } else {
+            qCWarning(KWIN_DRM) << "Unexpected TILE property on connector" << this << value;
         }
     }
 

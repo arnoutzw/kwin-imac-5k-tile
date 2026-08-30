@@ -40,13 +40,17 @@ namespace KWin
 
 static const auto s_disableTripleBuffering = environmentVariableBoolValue("KWIN_DRM_DISABLE_TRIPLE_BUFFERING");
 
-DrmOutput::DrmOutput(const std::shared_ptr<DrmConnector> &conn, DrmPipeline *pipeline)
+DrmOutput::DrmOutput(const std::shared_ptr<DrmConnector> &conn, DrmPipeline *pipeline, const QList<std::shared_ptr<DrmConnector>> &tileConnectors)
     : BackendOutput(pipeline->gpu()->drmDevice())
     , m_gpu(conn->gpu())
     , m_pipeline(pipeline)
     , m_connector(conn)
+    , m_tileConnectors(tileConnectors.isEmpty() ? QList{conn} : tileConnectors)
 {
     m_pipeline->setOutput(this);
+    m_pipeline->setTileConnectors(m_tileConnectors | std::views::transform([](const auto &connector) {
+        return connector.get();
+    }) | std::ranges::to<QList>());
     if (m_gpu->atomicModeSetting() && !s_disableTripleBuffering.value_or(false)) {
         m_renderLoop->setMaxPendingFrameCount(2);
     }
@@ -58,7 +62,7 @@ DrmOutput::DrmOutput(const std::shared_ptr<DrmConnector> &conn, DrmPipeline *pip
         .model = m_connector->modelName(),
         .serialNumber = edid->serialNumber(),
         .eisaId = edid->eisaId(),
-        .physicalSize = m_connector->physicalSize(),
+        .physicalSize = isTiled() ? QSize(m_connector->physicalSize().width() * m_connector->tileInfo()->gridSize.width(), m_connector->physicalSize().height() * m_connector->tileInfo()->gridSize.height()) : m_connector->physicalSize(),
         .edid = *edid,
         .subPixel = m_connector->subpixel(),
         .capabilities = computeCapabilities(),
@@ -80,15 +84,22 @@ DrmOutput::DrmOutput(const std::shared_ptr<DrmConnector> &conn, DrmPipeline *pip
 
 bool DrmOutput::addLeaseObjects(QList<uint32_t> &objectList)
 {
-    if (!m_pipeline->crtc()) {
+    if (m_pipeline->tileCrtcs().size() != m_pipeline->tileConnectors().size()
+        || std::ranges::any_of(m_pipeline->tileCrtcs(), [](DrmCrtc *crtc) {
+        return !crtc;
+    })) {
         qCWarning(KWIN_DRM) << "Can't lease connector: No suitable crtc available";
         return false;
     }
-    qCDebug(KWIN_DRM) << "adding connector" << m_pipeline->connector()->id() << "to lease";
-    objectList << m_pipeline->connector()->id();
-    objectList << m_pipeline->crtc()->id();
-    if (m_pipeline->crtc()->primaryPlane()) {
-        objectList << m_pipeline->crtc()->primaryPlane()->id();
+    for (qsizetype i = 0; i < m_pipeline->tileConnectors().size(); ++i) {
+        const auto connector = m_pipeline->tileConnectors()[i];
+        const auto crtc = m_pipeline->tileCrtcs()[i];
+        qCDebug(KWIN_DRM) << "adding connector" << connector->id() << "to lease";
+        objectList << connector->id();
+        objectList << crtc->id();
+        if (crtc->primaryPlane()) {
+            objectList << crtc->primaryPlane()->id();
+        }
     }
     return true;
 }
@@ -113,11 +124,14 @@ bool DrmOutput::shouldDisableNonPrimaryPlanes() const
 {
     // The kernel rejects async commits that change anything but the primary plane FB_ID
     // This disables the hardware cursor, so it doesn't interfere with that
-    return m_desiredPresentationMode == PresentationMode::Async || m_desiredPresentationMode == PresentationMode::AdaptiveAsync;
+    return isTiled() || m_desiredPresentationMode == PresentationMode::Async || m_desiredPresentationMode == PresentationMode::AdaptiveAsync;
 }
 
 std::expected<void, OutputError> DrmOutput::presentAsync(OutputLayer *layer, std::optional<std::chrono::nanoseconds> allowedVrrDelay)
 {
+    if (isTiled()) {
+        return std::unexpected(OutputError{.code = OutputErrorCode::AsyncFlipFailure, .message = QStringLiteral("Tiled outputs require compositing")});
+    }
     if (!m_pipeline) {
         // this can happen when the output gets hot-unplugged
         // FIXME fix output lifetimes so that this doesn't happen anymore...
@@ -177,11 +191,30 @@ void DrmOutput::refreshModes(State *nextState) const
     nextState->modes.clear();
 
     const auto drmModes = m_pipeline->connector()->modes();
-    for (const auto &drmMode : drmModes) {
-        nextState->modes.append(drmMode);
+    if (isTiled()) {
+        const auto tile = *m_connector->tileInfo();
+        const QSize logicalSize(tile.tileSize.width() * tile.gridSize.width(), tile.tileSize.height() * tile.gridSize.height());
+        QList<std::shared_ptr<DrmConnectorMode>> nextTiledModes;
+        for (const auto &drmMode : drmModes) {
+            if (drmMode->size() != tile.tileSize) {
+                continue;
+            }
+            const auto existing = std::ranges::find_if(m_tiledModes, [&drmMode](const auto &mode) {
+                return *mode == *drmMode;
+            });
+            nextTiledModes.append(existing != m_tiledModes.end() ? *existing : std::make_shared<DrmConnectorMode>(m_connector.get(), *drmMode->nativeMode(), logicalSize, drmMode->flags()));
+        }
+        m_tiledModes = nextTiledModes;
+        for (const auto &mode : m_tiledModes) {
+            nextState->modes.append(mode);
+        }
+    } else {
+        for (const auto &drmMode : drmModes) {
+            nextState->modes.append(drmMode);
+        }
     }
 
-    for (const auto &modeline : nextState->customModes) {
+    for (const auto &modeline : isTiled() ? QList<OutputModeline>{} : nextState->customModes) {
         if (auto mode = modeline.match(previousModes)) {
             nextState->modes.append(mode);
         } else {
@@ -261,6 +294,9 @@ BackendOutput::Capabilities DrmOutput::computeCapabilities() const
     }
     if (m_connector->abmLevel.isValid()) {
         capabilities |= Capability::AbmLevel;
+    }
+    if (isTiled()) {
+        capabilities &= ~(Capability::CustomModes | Capability::Vrr | Capability::Tearing | Capability::HighDynamicRange | Capability::WideColorGamut | Capability::AutoRotation);
     }
     return capabilities;
 }
@@ -360,6 +396,9 @@ void DrmOutput::repairPresentation()
 
 bool DrmOutput::recommendsOverlayUse() const
 {
+    if (isTiled()) {
+        return false;
+    }
     // Two drivers are known to have issues with overlays:
     // - amdgpu on some hardware has really slow atomic tests when overlays are involved
     // - Nvidia has more severe issues
@@ -380,6 +419,26 @@ DrmConnector *DrmOutput::connector() const
 DrmPipeline *DrmOutput::pipeline() const
 {
     return m_pipeline;
+}
+
+bool DrmOutput::isTiled() const
+{
+    return m_tileConnectors.size() > 1;
+}
+
+const QList<std::shared_ptr<DrmConnector>> &DrmOutput::tileConnectors() const
+{
+    return m_tileConnectors;
+}
+
+bool DrmOutput::hasTileConnectors(const QList<std::shared_ptr<DrmConnector>> &connectors) const
+{
+    return m_tileConnectors.size() == connectors.size()
+        && std::ranges::equal(m_tileConnectors, connectors, {}, [](const auto &connector) {
+        return connector->id();
+    }, [](const auto &connector) {
+        return connector->id();
+    });
 }
 
 std::optional<uint32_t> DrmOutput::decideAutomaticBpcLimit() const
