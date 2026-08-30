@@ -29,11 +29,13 @@
 #include "utils/envvar.h"
 
 #include <QFile>
+#include <QSet>
 #include <algorithm>
 #include <cstdint>
 #include <drm_fourcc.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <functional>
 #include <gbm.h>
 #include <libdrm/drm_mode.h>
 #include <poll.h>
@@ -322,27 +324,63 @@ bool DrmGpu::updateOutputs()
     }
     for (auto it = m_connectors.begin(); it != m_connectors.end();) {
         DrmConnector *conn = it->get();
-        const auto output = findOutput(conn->id());
+        DrmOutput *output = findOutput(conn->id());
         const bool stillExists = existing.contains(conn);
         if (!stillExists || !conn->isConnected()) {
             if (output) {
                 removeOutput(output);
             }
-        } else if (!output) {
-            qCDebug(KWIN_DRM, "New %soutput on GPU %s: %s", conn->isNonDesktop() ? "non-desktop " : "", qPrintable(m_drmDevice->path()), qPrintable(conn->modelName()));
-            auto &pipeline = m_pipelineMap[conn];
-            pipeline = std::make_unique<DrmPipeline>(conn);
-            m_pipelines.push_back(pipeline.get());
-            auto output = new DrmOutput(*it, pipeline.get());
-            m_drmOutputs << output;
-            addedOutputs << output;
-            Q_EMIT outputAdded(output);
-            pipeline->setActive(true);
-            pipeline->setEnable(false);
-            pipeline->setMode(conn->modes().front());
-            pipeline->applyPendingChanges();
         } else {
-            output->updateConnectorProperties();
+            const auto tileGroupFor = [this, &existing](const std::shared_ptr<DrmConnector> &origin) {
+                const auto originInfo = origin->tileInfo();
+                if (!originInfo || originInfo->gridSize.width() * originInfo->gridSize.height() <= 1) {
+                    return QList{origin};
+                }
+                QList<std::shared_ptr<DrmConnector>> group;
+                QSet<QPoint> locations;
+                for (const auto &candidate : m_connectors) {
+                    const auto info = candidate->tileInfo();
+                    if (!existing.contains(candidate.get()) || !candidate->isConnected() || !info || info->groupId != originInfo->groupId || info->gridSize != originInfo->gridSize || info->tileSize != originInfo->tileSize || locations.contains(info->location)) {
+                        continue;
+                    }
+                    locations.insert(info->location);
+                    group.append(candidate);
+                }
+                if (group.size() != originInfo->gridSize.width() * originInfo->gridSize.height()) {
+                    return QList{origin};
+                }
+                std::ranges::sort(group, [](const auto &left, const auto &right) {
+                    const QPoint l = left->tileInfo()->location;
+                    const QPoint r = right->tileInfo()->location;
+                    return l.y() == r.y() ? l.x() < r.x() : l.y() < r.y();
+                });
+                return group.front()->tileInfo()->location == QPoint(0, 0) ? group : QList{origin};
+            };
+            const auto tileGroup = tileGroupFor(*it);
+            const bool isSecondaryTile = tileGroup.size() > 1 && tileGroup.front().get() != conn;
+            if (isSecondaryTile && output) {
+                removeOutput(output);
+                output = nullptr;
+            } else if (output && !output->hasTileConnectors(tileGroup)) {
+                removeOutput(output);
+                output = nullptr;
+            }
+            if (!isSecondaryTile && !output) {
+                qCDebug(KWIN_DRM, "New %soutput on GPU %s: %s", conn->isNonDesktop() ? "non-desktop " : "", qPrintable(m_drmDevice->path()), qPrintable(conn->modelName()));
+                auto &pipeline = m_pipelineMap[conn];
+                pipeline = std::make_unique<DrmPipeline>(conn);
+                m_pipelines.push_back(pipeline.get());
+                output = new DrmOutput(*it, pipeline.get(), tileGroup);
+                m_drmOutputs << output;
+                addedOutputs << output;
+                Q_EMIT outputAdded(output);
+                pipeline->setActive(true);
+                pipeline->setEnable(false);
+                pipeline->setMode(std::static_pointer_cast<DrmConnectorMode>(output->currentMode()));
+                pipeline->applyPendingChanges();
+            } else if (output) {
+                output->updateConnectorProperties();
+            }
         }
         if (stillExists) {
             if (conn->isConnected() && conn->linkStatus.isValid() && conn->linkStatus.enumValue() == DrmConnector::LinkStatus::Bad) {
@@ -391,49 +429,38 @@ std::expected<void, OutputError> DrmGpu::checkCrtcAssignment(QList<DrmConnector 
         pipeline->setCrtc(nullptr);
         return checkCrtcAssignment(connectors, crtcs, deadline);
     }
-    if (crtcs.isEmpty()) {
+    const QList<DrmConnector *> tileConnectors = pipeline->tileConnectors();
+    if (crtcs.size() < tileConnectors.size()) {
         return std::unexpected(OutputError{
             .code = OutputErrorCode::NotEnoughCrtcs,
             .message = QStringLiteral("More outputs are enabled than there are CRTCs"),
         });
     }
-    DrmCrtc *currentCrtc = nullptr;
-    std::expected<void, OutputError> ret;
-    if (m_atomicModeSetting) {
-        // try the crtc that this connector is already connected to first
-        const uint32_t id = connector->crtcId.value();
-        auto it = std::ranges::find_if(crtcs, [id](const DrmCrtc *crtc) {
-            return id == crtc->id();
+    std::function<std::expected<void, OutputError>(qsizetype, QList<DrmCrtc *>)> assign;
+    assign = [&](qsizetype index, QList<DrmCrtc *> available) -> std::expected<void, OutputError> {
+        if (index == tileConnectors.size()) {
+            return checkCrtcAssignment(connectors, available, deadline);
+        }
+        const uint32_t currentId = m_atomicModeSetting ? tileConnectors[index]->crtcId.value() : 0;
+        std::ranges::stable_sort(available, [currentId](DrmCrtc *left, DrmCrtc *right) {
+            return left->id() == currentId && right->id() != currentId;
         });
-        if (it != crtcs.end()) {
-            currentCrtc = *it;
-            auto crtcsLeft = crtcs;
-            crtcsLeft.removeOne(currentCrtc);
-            pipeline->setCrtc(currentCrtc);
-            ret = checkCrtcAssignment(connectors, crtcsLeft, deadline);
-            if (ret
-                || ret.error().code == OutputErrorCode::NoPermission
-                || ret.error().code == OutputErrorCode::InvalidApiUsage
-                || ret.error().code == OutputErrorCode::Timeout) {
+        std::expected<void, OutputError> ret = std::unexpected(OutputError{.code = OutputErrorCode::NotEnoughCrtcs, .message = QStringLiteral("No compatible CRTC for tile")});
+        for (DrmCrtc *crtc : std::as_const(available)) {
+            if (!tileConnectors[index]->isCrtcSupported(crtc)) {
+                continue;
+            }
+            auto left = available;
+            left.removeOne(crtc);
+            pipeline->setTileCrtc(index, crtc);
+            ret = assign(index + 1, left);
+            if (ret || ret.error().code == OutputErrorCode::NoPermission || ret.error().code == OutputErrorCode::InvalidApiUsage || ret.error().code == OutputErrorCode::Timeout) {
                 return ret;
             }
         }
-    }
-    for (DrmCrtc *crtc : std::as_const(crtcs)) {
-        if (connector->isCrtcSupported(crtc) && crtc != currentCrtc) {
-            auto crtcsLeft = crtcs;
-            crtcsLeft.removeOne(crtc);
-            pipeline->setCrtc(crtc);
-            ret = checkCrtcAssignment(connectors, crtcsLeft, deadline);
-            if (ret
-                || ret.error().code == OutputErrorCode::NoPermission
-                || ret.error().code == OutputErrorCode::InvalidApiUsage
-                || ret.error().code == OutputErrorCode::Timeout) {
-                return ret;
-            }
-        }
-    }
-    return ret;
+        return ret;
+    };
+    return assign(0, crtcs);
 }
 
 static const std::chrono::milliseconds s_checkCrtcTimeout = environmentVariableIntValue("KWIN_DRM_PENDING_CONFIG_TIMEOUT").transform([](int value) {
@@ -447,7 +474,9 @@ std::expected<void, OutputError> DrmGpu::testPendingConfiguration()
     // only change resources that aren't currently leased away
     for (const auto &conn : m_connectors) {
         const bool isLeased = std::ranges::any_of(m_drmOutputs, [&conn](const auto output) {
-            return output->lease() && output->pipeline()->connector() == conn.get();
+            return output->lease() && std::ranges::any_of(output->tileConnectors(), [&conn](const auto &tileConnector) {
+                return tileConnector.get() == conn.get();
+            });
         });
         if (!isLeased) {
             connectors.push_back(conn.get());
@@ -455,7 +484,7 @@ std::expected<void, OutputError> DrmGpu::testPendingConfiguration()
     }
     for (const auto &crtc : m_crtcs) {
         const bool isLeased = std::ranges::any_of(m_drmOutputs, [&crtc](const auto output) {
-            return output->lease() && output->pipeline()->crtc() == crtc.get();
+            return output->lease() && output->pipeline()->tileCrtcs().contains(crtc.get());
         });
         if (!isLeased) {
             crtcs.push_back(crtc.get());
@@ -879,11 +908,14 @@ QList<DrmObject *> DrmGpu::unusedModesetObjects() const
 {
     QList<DrmObject *> ret = m_allObjects;
     for (const DrmPipeline *pipeline : m_pipelines) {
-        ret.removeOne(pipeline->connector());
-        if (pipeline->crtc()) {
-            ret.removeOne(pipeline->crtc());
-            // for modesets, only the primary plane should be enabled
-            ret.removeOne(pipeline->crtc()->primaryPlane());
+        for (DrmConnector *connector : pipeline->tileConnectors()) {
+            ret.removeOne(connector);
+        }
+        for (DrmCrtc *crtc : pipeline->tileCrtcs()) {
+            if (crtc) {
+                ret.removeOne(crtc);
+                ret.removeOne(crtc->primaryPlane());
+            }
         }
     }
     return ret;
@@ -942,6 +974,10 @@ void DrmGpu::assignOutputLayers()
                 continue;
             }
             QList<DrmPipelineLayer *> layers = {m_planeLayerMap[pipeline->crtc()->primaryPlane()].get()};
+            if (pipeline->isTiled()) {
+                pipeline->setLayers(layers);
+                continue;
+            }
             for (DrmPlane *plane : freePlanes) {
                 if (plane->isCrtcSupported(pipeline->crtc()->pipeIndex())
                     && plane->type.enumValue() == DrmPlane::TypeIndex::Cursor) {

@@ -58,6 +58,9 @@ public:
 
     DrmConnector *connector() const;
     DrmGpu *gpu() const;
+    bool isTiled() const;
+    const QList<DrmConnector *> &tileConnectors() const;
+    const QList<DrmCrtc *> &tileCrtcs() const;
 
     void pageFlipped(std::chrono::nanoseconds timestamp);
     bool modesetPresentPending() const;
@@ -83,6 +86,8 @@ public:
     const std::shared_ptr<IccProfile> &iccProfile() const;
 
     void setCrtc(DrmCrtc *crtc);
+    void setTileConnectors(const QList<DrmConnector *> &connectors);
+    void setTileCrtc(qsizetype index, DrmCrtc *crtc);
     void setMode(const std::shared_ptr<DrmConnectorMode> &mode);
     void setActive(bool active);
     void setEnable(bool enable);
@@ -123,11 +128,13 @@ private:
     std::expected<void, OutputError> prepareAtomicModeset(DrmAtomicCommit *commit);
     std::expected<void, OutputError> prepareAtomicPresentation(DrmAtomicCommit *commit, const std::shared_ptr<OutputFrame> &frame);
     std::expected<void, OutputError> prepareAtomicPlane(DrmAtomicCommit *commit, DrmPlane *plane, DrmPipelineLayer *layer, const std::shared_ptr<OutputFrame> &frame);
+    std::expected<void, OutputError> prepareAtomicPlaneForCrtc(DrmAtomicCommit *commit, DrmPlane *plane, DrmCrtc *crtc, DrmPipelineLayer *layer, const Rect &source, const Rect &target, const std::shared_ptr<OutputFrame> &frame);
     void prepareAtomicDisable(DrmAtomicCommit *commit);
     static std::expected<void, OutputError> commitPipelinesAtomic(const QList<DrmPipeline *> &pipelines, DrmGpu *gpu, CommitMode mode, const std::shared_ptr<OutputFrame> &frame, const QList<DrmObject *> &unusedObjects);
 
     DrmOutput *m_output = nullptr;
     DrmConnector *m_connector = nullptr;
+    QList<DrmConnector *> m_tileConnectors;
 
     bool m_modesetPresentPending = false;
     ColorPipeline m_currentLegacyGamma;
@@ -135,6 +142,7 @@ private:
     struct State
     {
         DrmCrtc *crtc = nullptr;
+        QList<DrmCrtc *> tileCrtcs;
         bool active = true; // whether or not the pipeline should be currently used
         bool enabled = true; // whether or not the pipeline needs a crtc
         bool needsModeset = false;

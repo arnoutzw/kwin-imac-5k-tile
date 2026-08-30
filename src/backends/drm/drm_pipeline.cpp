@@ -210,12 +210,18 @@ std::expected<void, OutputError> DrmPipeline::prepareAtomicCommit(DrmAtomicCommi
 
 std::expected<void, OutputError> DrmPipeline::prepareAtomicPresentation(DrmAtomicCommit *commit, const std::shared_ptr<OutputFrame> &frame)
 {
-    commit->setPresentationMode(m_pending.presentationMode);
+    commit->setPresentationMode(isTiled() ? PresentationMode::VSync : m_pending.presentationMode);
     if (m_connector->contentType.isValid()) {
         commit->addEnum(m_connector->contentType, m_pending.contentType);
     }
 
-    if (m_pending.crtc->vrrEnabled.isValid()) {
+    if (isTiled()) {
+        for (DrmCrtc *crtc : std::as_const(m_pending.tileCrtcs)) {
+            if (crtc && crtc->vrrEnabled.isValid()) {
+                commit->setVrr(crtc, false);
+            }
+        }
+    } else if (m_pending.crtc->vrrEnabled.isValid()) {
         commit->setVrr(m_pending.crtc, m_pending.presentationMode == PresentationMode::AdaptiveSync || m_pending.presentationMode == PresentationMode::AdaptiveAsync);
     }
 
@@ -236,6 +242,14 @@ std::expected<void, OutputError> DrmPipeline::prepareAtomicPresentation(DrmAtomi
         }
     }
 
+    if (isTiled()) {
+        for (qsizetype i = 1; i < m_pending.tileCrtcs.size(); ++i) {
+            for (DrmAbstractColorOp *op = m_pending.tileCrtcs[i] ? m_pending.tileCrtcs[i]->postBlendingPipeline : nullptr; op; op = op->next()) {
+                op->bypass(commit);
+            }
+        }
+    }
+
     return {};
 }
 
@@ -246,6 +260,38 @@ static const std::map<YUVMatrixCoefficients, DrmPlane::ColorEncoding> s_coeffici
 };
 
 std::expected<void, OutputError> DrmPipeline::prepareAtomicPlane(DrmAtomicCommit *commit, DrmPlane *plane, DrmPipelineLayer *layer, const std::shared_ptr<OutputFrame> &frame)
+{
+    if (!isTiled() || plane != m_pending.crtc->primaryPlane()) {
+        return prepareAtomicPlaneForCrtc(commit, plane, m_pending.crtc, layer, layer->sourceRect().toRect(), layer->targetRect(), frame);
+    }
+    if (!layer->isEnabled()) {
+        for (DrmCrtc *crtc : std::as_const(m_pending.tileCrtcs)) {
+            if (crtc && crtc->primaryPlane()) {
+                crtc->primaryPlane()->disable(commit);
+            }
+        }
+        return {};
+    }
+    if (m_pending.tileCrtcs.size() != m_tileConnectors.size()) {
+        return std::unexpected(OutputError{.code = OutputErrorCode::NotEnoughCrtcs, .message = QStringLiteral("Not all output tiles have a CRTC")});
+    }
+    for (qsizetype i = 0; i < m_tileConnectors.size(); ++i) {
+        const auto info = m_tileConnectors[i]->tileInfo();
+        DrmCrtc *crtc = m_pending.tileCrtcs[i];
+        if (!info || !crtc || !crtc->primaryPlane()) {
+            return std::unexpected(OutputError{.code = OutputErrorCode::InvalidApiUsage, .message = QStringLiteral("Invalid tiled output setup")});
+        }
+        const Rect source(QPoint(info->location.x() * info->tileSize.width(), info->location.y() * info->tileSize.height()), info->tileSize);
+        const Rect target(QPoint(0, 0), info->tileSize);
+        auto ret = prepareAtomicPlaneForCrtc(commit, crtc->primaryPlane(), crtc, layer, source, target, frame);
+        if (!ret) {
+            return ret;
+        }
+    }
+    return {};
+}
+
+std::expected<void, OutputError> DrmPipeline::prepareAtomicPlaneForCrtc(DrmAtomicCommit *commit, DrmPlane *plane, DrmCrtc *crtc, DrmPipelineLayer *layer, const Rect &source, const Rect &target, const std::shared_ptr<OutputFrame> &frame)
 {
     if (!layer->isEnabled()) {
         plane->disable(commit);
@@ -274,9 +320,9 @@ std::expected<void, OutputError> DrmPipeline::prepareAtomicPlane(DrmAtomicCommit
             .message = QStringLiteral("Plane doesn't support requested rotation"),
         });
     }
-    commit->addProperty(plane->crtcId, m_pending.crtc->id());
+    commit->addProperty(plane->crtcId, crtc->id());
     commit->addBuffer(plane, fb, frame);
-    plane->set(commit, layer->sourceRect().toRect(), layer->targetRect());
+    plane->set(commit, source, target);
     if (plane->vmHotspotX.isValid() && plane->vmHotspotY.isValid()) {
         commit->addProperty(plane->vmHotspotX, std::round(layer->hotspot().x()));
         commit->addProperty(plane->vmHotspotY, std::round(layer->hotspot().y()));
@@ -360,6 +406,19 @@ std::expected<void, OutputError> DrmPipeline::prepareAtomicPlane(DrmAtomicCommit
 
 void DrmPipeline::prepareAtomicDisable(DrmAtomicCommit *commit)
 {
+    if (isTiled()) {
+        for (qsizetype i = 0; i < m_tileConnectors.size(); ++i) {
+            m_tileConnectors[i]->disable(commit);
+            DrmCrtc *crtc = i < m_pending.tileCrtcs.size() ? m_pending.tileCrtcs[i] : nullptr;
+            if (crtc) {
+                crtc->disable(commit);
+                if (crtc->primaryPlane()) {
+                    crtc->primaryPlane()->disable(commit);
+                }
+            }
+        }
+        return;
+    }
     m_connector->disable(commit);
     if (m_pending.crtc) {
         m_pending.crtc->disable(commit);
@@ -473,6 +532,38 @@ std::expected<void, OutputError> DrmPipeline::prepareAtomicModeset(DrmAtomicComm
         commit->addProperty(m_pending.crtc->sharpnessStrength, sharpness);
     }
 
+    for (qsizetype i = 1; i < m_tileConnectors.size(); ++i) {
+        DrmConnector *connector = m_tileConnectors[i];
+        DrmCrtc *crtc = i < m_pending.tileCrtcs.size() ? m_pending.tileCrtcs[i] : nullptr;
+        if (!crtc) {
+            return std::unexpected(OutputError{.code = OutputErrorCode::NotEnoughCrtcs, .message = QStringLiteral("Missing CRTC for output tile")});
+        }
+        commit->addProperty(connector->crtcId, crtc->id());
+        if (connector->broadcastRGB.isValid()) {
+            commit->addEnum(connector->broadcastRGB, DrmConnector::rgbRangeToBroadcastRgb(m_pending.rgbRange));
+        }
+        if (connector->linkStatus.isValid()) {
+            commit->addEnum(connector->linkStatus, DrmConnector::LinkStatus::Good);
+        }
+        if (connector->maxBpc.isValid()) {
+            commit->addProperty(connector->maxBpc, std::clamp<uint32_t>(m_pending.maxBpc, connector->maxBpc.minValue(), connector->maxBpc.maxValue()));
+        }
+        if (connector->hdrMetadata.isValid()) {
+            commit->addBlob(connector->hdrMetadata, nullptr);
+        }
+        if (connector->colorspace.isValid()) {
+            commit->addEnum(connector->colorspace, DrmConnector::Colorspace::Default);
+        }
+        if (connector->scalingMode.isValid() && connector->scalingMode.hasEnum(DrmConnector::ScalingMode::None)) {
+            commit->addEnum(connector->scalingMode, DrmConnector::ScalingMode::None);
+        }
+        commit->addProperty(crtc->active, 1);
+        commit->addBlob(crtc->modeId, m_pending.mode->blob());
+        if (crtc->degammaLut.isValid()) {
+            commit->addProperty(crtc->degammaLut, 0);
+        }
+    }
+
     return {};
 }
 
@@ -544,6 +635,21 @@ DrmConnector *DrmPipeline::connector() const
 DrmGpu *DrmPipeline::gpu() const
 {
     return m_connector->gpu();
+}
+
+bool DrmPipeline::isTiled() const
+{
+    return m_tileConnectors.size() > 1;
+}
+
+const QList<DrmConnector *> &DrmPipeline::tileConnectors() const
+{
+    return m_tileConnectors;
+}
+
+const QList<DrmCrtc *> &DrmPipeline::tileCrtcs() const
+{
+    return m_pending.tileCrtcs;
 }
 
 void DrmPipeline::pageFlipped(std::chrono::nanoseconds timestamp)
@@ -654,6 +760,28 @@ const std::shared_ptr<IccProfile> &DrmPipeline::iccProfile() const
 void DrmPipeline::setCrtc(DrmCrtc *crtc)
 {
     m_pending.crtc = crtc;
+    if (!crtc && !m_pending.tileCrtcs.isEmpty()) {
+        std::fill(m_pending.tileCrtcs.begin(), m_pending.tileCrtcs.end(), nullptr);
+    } else if (m_pending.tileCrtcs.isEmpty()) {
+        m_pending.tileCrtcs.append(crtc);
+    } else {
+        m_pending.tileCrtcs[0] = crtc;
+    }
+}
+
+void DrmPipeline::setTileConnectors(const QList<DrmConnector *> &connectors)
+{
+    m_tileConnectors = connectors.isEmpty() ? QList{m_connector} : connectors;
+    m_pending.tileCrtcs.resize(m_tileConnectors.size());
+    m_next.tileCrtcs.resize(m_tileConnectors.size());
+}
+
+void DrmPipeline::setTileCrtc(qsizetype index, DrmCrtc *crtc)
+{
+    m_pending.tileCrtcs[index] = crtc;
+    if (index == 0) {
+        m_pending.crtc = crtc;
+    }
 }
 
 void DrmPipeline::setMode(const std::shared_ptr<DrmConnectorMode> &mode)

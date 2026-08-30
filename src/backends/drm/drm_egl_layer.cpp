@@ -88,7 +88,7 @@ static const bool s_directScanoutDisabled = environmentVariableBoolValue("KWIN_D
 
 bool EglGbmLayer::earlyScanoutChecks()
 {
-    if (s_directScanoutDisabled) {
+    if (s_directScanoutDisabled || drmOutput()->isTiled()) {
         return false;
     }
     if (m_type != OutputLayerType::Primary && drmOutput()->shouldDisableNonPrimaryPlanes()) {

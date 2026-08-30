@@ -26,6 +26,7 @@ namespace KWin
 {
 
 class DrmConnector;
+class DrmConnectorMode;
 class DrmGpu;
 class DrmPipeline;
 class DumbSwapchain;
@@ -37,10 +38,13 @@ class KWIN_EXPORT DrmOutput : public BackendOutput
     Q_OBJECT
 
 public:
-    explicit DrmOutput(const std::shared_ptr<DrmConnector> &connector, DrmPipeline *pipeline);
+    explicit DrmOutput(const std::shared_ptr<DrmConnector> &connector, DrmPipeline *pipeline, const QList<std::shared_ptr<DrmConnector>> &tileConnectors = {});
 
     DrmConnector *connector() const;
     DrmPipeline *pipeline() const;
+    bool isTiled() const;
+    const QList<std::shared_ptr<DrmConnector>> &tileConnectors() const;
+    bool hasTileConnectors(const QList<std::shared_ptr<DrmConnector>> &connectors) const;
 
     std::expected<void, OutputError> testPresentation(const std::shared_ptr<OutputFrame> &frame) override;
     std::expected<void, OutputError> present(const QList<OutputLayer *> &layersToUpdate, const std::shared_ptr<OutputFrame> &frame) override;
@@ -95,6 +99,8 @@ private:
     DrmGpu *const m_gpu;
     DrmPipeline *m_pipeline;
     const std::shared_ptr<DrmConnector> m_connector;
+    QList<std::shared_ptr<DrmConnector>> m_tileConnectors;
+    mutable QList<std::shared_ptr<DrmConnectorMode>> m_tiledModes;
 
     DrmLease *m_lease = nullptr;
 
